@@ -32,6 +32,13 @@
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
   </PropertyGroup>
 
+  <!-- The SDK only optimizes a configuration which is named Release. Without this the GPU configuration is built like Debug, and then .NET
+       does not optimize the library while it is running either: sampling takes twice as long, and 32 conversations in one batch generate
+       about 20% fewer tokens per second (1B model, RTX 4060 Ti). -->
+  <PropertyGroup Condition="'$(Configuration)' == 'GPU'">
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
   <PropertyGroup>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <GenerateDocumentationFile>True</GenerateDocumentationFile>

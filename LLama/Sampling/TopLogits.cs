@@ -24,13 +24,6 @@ internal static class TopLogits
     public const int MaxCount = 512;
 
     /// <summary>
-    /// <c>MethodImplOptions.AggressiveOptimization</c>, which has no name in netstandard2.0. Without it the first few dozen tokens
-    /// of every process are scanned by code which has not been optimized yet, and that takes several times as long. Runtimes which
-    /// do not know this flag ignore it.
-    /// </summary>
-    private const MethodImplOptions FullyOptimized = (MethodImplOptions)512;
-
-    /// <summary>
     /// Find the highest logits and write them to <paramref name="top"/>, most likely token first.
     /// </summary>
     /// <remarks>
@@ -82,10 +75,14 @@ internal static class TopLogits
     /// <summary>
     /// Offer all logits from <paramref name="start"/> onwards to the heap.
     /// </summary>
+    /// <remarks>
+    /// This and the methods it calls are optimized before their first call. Otherwise it takes about twice as long to find the candidates for
+    /// the first few dozen tokens of every process.
+    /// </remarks>
     /// <param name="logits">One logit for every token in the vocabulary.</param>
     /// <param name="start">First token which has not been offered to the heap yet.</param>
     /// <param name="heap">Heap of the best candidates so far, with the least likely one at the root. Must not be empty.</param>
-    [MethodImpl(FullyOptimized)]
+    [MethodImpl(MethodImplOptionsConstants.Optimize)]
     private static void ReplaceWithBetter(ReadOnlySpan<float> logits, int start, Span<LLamaTokenData> heap)
     {
         // Once the heap holds a few good candidates almost nothing beats the worst of them. So test several vectors with a single
@@ -122,7 +119,7 @@ internal static class TopLogits
     /// <param name="start">First token to offer.</param>
     /// <param name="end">One past the last token to offer.</param>
     /// <param name="heap">Heap of the best candidates so far, with the least likely one at the root. Must not be empty.</param>
-    [MethodImpl(FullyOptimized)]
+    [MethodImpl(MethodImplOptionsConstants.Optimize)]
     private static void OfferEach(ReadOnlySpan<float> logits, int start, int end, Span<LLamaTokenData> heap)
     {
         for (var token = start; token < end; token++)
@@ -143,7 +140,7 @@ internal static class TopLogits
     /// <param name="heap">Heap with the least likely candidate at the root.</param>
     /// <param name="index">The candidate to replace. Everything below it has to be a valid heap already.</param>
     /// <param name="item">The candidate to put into the heap instead.</param>
-    [MethodImpl(FullyOptimized)]
+    [MethodImpl(MethodImplOptionsConstants.Optimize)]
     private static void Insert(Span<LLamaTokenData> heap, int index, LLamaTokenData item)
     {
         // The place which is free moves all the way down, along the least likely children
