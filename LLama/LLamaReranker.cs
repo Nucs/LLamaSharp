@@ -93,13 +93,15 @@ public sealed partial class LLamaReranker
     /// <summary>
     /// Retrieve relevance score for input and document by reranking
     /// </summary>
-    /// <param name="input"></param>
-    /// <param name="document"></param>
-    /// <param name="cancellationToken"></param>
+    /// <param name="input">The query.</param>
+    /// <param name="document">The document to compare with the query. Together they have to fit into a single batch.</param>
+    /// <param name="cancellationToken">Checked before the model runs, after that the call is not interrupted.</param>
     /// <param name="normalize">Whether to normalize the score to the range (0, 1)</param>
-    /// <returns></returns>
-    /// <exception cref="RuntimeError"></exception>
-    /// <exception cref="NotSupportedException"></exception>
+    /// <returns>The score (higher is more relevant), and the number of tokens in the query and the document together.</returns>
+    /// <exception cref="ArgumentException">Thrown if there are more tokens than fit into a batch.</exception>
+    /// <exception cref="RuntimeError">Thrown if llama.cpp fails to encode or decode the tokens.</exception>
+    /// <exception cref="NotSupportedException">Thrown if the model is neither an encoder nor a decoder.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled.</exception>
     public async Task<(float Score, int Tokens)> GetRelevanceScoreWithTokenCount(string input, string document, bool normalize = false, CancellationToken cancellationToken = default)
     {
         var inputTokens = Context.Tokenize(input);
@@ -109,8 +111,8 @@ public sealed partial class LLamaReranker
         for (var i = 0; i < tokens.Length; i++)
             batch.Add(tokens[i], i, LLamaSeqId.Zero, true);
 
-        // clear previous kv_cache values
-        Context.NativeHandle.MemoryClear();
+        // clear previous kv_cache values. The data does not have to be wiped for that, which would take several milliseconds.
+        Context.NativeHandle.MemoryClear(false);
 
         // Check if we should cancel the work, just before doing anything expensive (encode/decode)
         cancellationToken.ThrowIfCancellationRequested();
@@ -140,18 +142,31 @@ public sealed partial class LLamaReranker
 
         var score = Context.NativeHandle.GetEmbeddingsSeq(LLamaSeqId.Zero)[0];
 
-        Context.NativeHandle.MemoryClear();
+        // A numeric overflow leaves NaN in the memory. Masking unused cells does not hide NaN, so in this case the data has to be wiped, or
+        // the next scores would be NaN as well.
+        Context.NativeHandle.MemoryClear(float.IsNaN(score));
 
         return (normalize ? Sigmoid(score) : score, tokens.Length);
     }
 
+    /// <summary>
+    /// Compute the scores of several documents with a single batch.
+    /// </summary>
+    /// <param name="batch">The query and one of the documents for each sequence. The sequences have to be numbered from zero without gaps.</param>
+    /// <param name="normalize">Whether to normalize the scores to the range (0, 1)</param>
+    /// <param name="cancellationToken">Checked before the model runs, after that the call is not interrupted.</param>
+    /// <returns>One score per sequence, in the order of the sequences.</returns>
+    /// <exception cref="ArgumentException">Thrown if the batch is larger than the batch size of the context.</exception>
+    /// <exception cref="RuntimeError">Thrown if llama.cpp fails to encode or decode the batch.</exception>
+    /// <exception cref="NotSupportedException">Thrown if the model is neither an encoder nor a decoder.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled.</exception>
     private async Task<IReadOnlyList<float>> CalcRelevanceScores(LLamaBatch batch, bool normalize = false, CancellationToken cancellationToken = default)
     {
         var (logicCap, _) = batch.GetLogitPositions()[batch.LogitPositionCount - 1];
         var seqNum = logicCap.Value + 1;
         List<float> scores = new List<float>(seqNum);
-        // clear previous kv_cache values
-        Context.NativeHandle.MemoryClear();
+        // clear previous kv_cache values. The data does not have to be wiped for that, which would take several milliseconds.
+        Context.NativeHandle.MemoryClear(false);
 
         // Check if we should cancel the work, just before doing anything expensive (encode/decode)
         cancellationToken.ThrowIfCancellationRequested();
@@ -185,7 +200,9 @@ public sealed partial class LLamaReranker
             scores.Add(normalize ? Sigmoid(score) : score);
         }
 
-        Context.NativeHandle.MemoryClear();
+        // A numeric overflow leaves NaN in the memory. Masking unused cells does not hide NaN, so in this case the data has to be wiped, or
+        // the next scores would be NaN as well.
+        Context.NativeHandle.MemoryClear(scores.Exists(float.IsNaN));
 
         return scores;
     }

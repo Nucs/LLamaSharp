@@ -80,6 +80,12 @@ Therefore, please modify the prompt correspondingly when switching from one mode
 
 Despite the differences between interactive mode and instruct mode, both of them are stateful mode. That is, your previous question/instruction will impact on the current response from LLM. On the contrary, the stateless executor does not have such a "memory". No matter how many times you talk to it, it will only concentrate on what you say in this time. It is very useful when you want a clean context, without being affected by previous inputs.
 
+By default it creates a new context for every call and disposes it afterwards, so it does not use any memory in between. With a short prompt creating the context takes most of the time until the first token. If you call the executor often then let it keep one context instead. The responses are the same, but the memory is only released when you dispose the executor.
+
+```cs
+using var executor = new StatelessExecutor(model, parameters, keepContextAlive: true);
+```
+
 Since the stateless executor has no memory of conversations before, you need to input your question with the whole prompt into it to get the better answer.
 
 For example, if you feed `Q: Who is Trump? A: ` to the stateless executor, it may give the following answer with the antiprompt `Q: `.

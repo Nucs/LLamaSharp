@@ -86,6 +86,32 @@ namespace LLama.Native
         /// </summary>
         public SafeLlamaModelHandle.Vocabulary Vocab => ThrowIfDisposed().Vocab;
 
+        /// <summary>
+        /// Whether llama.cpp may already have picked tokens while decoding, using samplers which were part of the parameters of this
+        /// context. In that case tokens must come from <see cref="SafeLLamaSamplerChainHandle.Sample"/>, because picking one from the
+        /// logits would ignore the choice which has already been made.
+        /// </summary>
+        internal bool UsesBackendSampling { get; private set; }
+
+        /// <summary>
+        /// The most outputs one batch can have. llama.cpp guards this with an assertion which terminates the whole process, so every
+        /// batch has to be checked before it is submitted.
+        /// </summary>
+        private uint _outputsMax = uint.MaxValue;
+
+        /// <summary>
+        /// Whether every item of a batch is an output, no matter how many of them ask for one. This is the case while embeddings are
+        /// enabled.
+        /// </summary>
+        private bool _outputsEverything;
+
+        /// <summary>
+        /// Held while asking llama.cpp for an output, so that conversations can be sampled on different threads. The first request after a
+        /// decode finishes the work, and even later ones make some backends clean up, which two threads must not do at the same time.
+        /// A request takes a fraction of a microsecond. The outputs which it returns are only memory, using them does not need the lock.
+        /// </summary>
+        internal object OutputsLock { get; } = new();
+
         private SafeLlamaModelHandle? _model;
         #endregion
 
@@ -116,10 +142,13 @@ namespace LLama.Native
         /// <summary>
         /// Create a new llama_state for the given model
         /// </summary>
-        /// <param name="model"></param>
-        /// <param name="lparams"></param>
-        /// <returns></returns>
-        /// <exception cref="RuntimeError"></exception>
+        /// <param name="model">The model to create a context for. It is not released before the context has been disposed.</param>
+        /// <param name="lparams">
+        /// The parameters, these are not validated. Note that llama.cpp terminates the process if <see cref="LLamaContextParams.n_outputs_max"/>
+        /// is neither zero nor at least <see cref="LLamaContextParams.n_seq_max"/>.
+        /// </param>
+        /// <returns>A new context with an empty memory. Dispose it to release the memory.</returns>
+        /// <exception cref="RuntimeError">Thrown if llama.cpp cannot create the context, usually because there is not enough memory.</exception>
         public static SafeLLamaContextHandle Create(SafeLlamaModelHandle model, LLamaContextParams lparams)
         {
             var ctx = llama_init_from_model(model, lparams);
@@ -131,6 +160,12 @@ namespace LLama.Native
             ctx._model = model;
             var success = false;
             ctx._model.DangerousAddRef(ref success);
+
+            ctx.UsesBackendSampling = lparams.n_samplers > 0;
+
+            // Zero leaves the batch size as the only limit, and so do models with an encoder
+            ctx._outputsMax = lparams.n_outputs_max == 0 || model.HasEncoder ? uint.MaxValue : lparams.n_outputs_max;
+            ctx._outputsEverything = lparams.embeddings;
 
             return ctx;
         }
@@ -487,9 +522,14 @@ namespace LLama.Native
         /// Set whether the context outputs embeddings or not
         /// </summary>
         /// <param name="value">If true, embeddings will be returned but logits will not</param>
+        /// <remarks>
+        /// Changing this makes the next decode or encode reserve all of its memory again, which takes about as long as creating a small
+        /// context. If embeddings are needed from the start then set <see cref="LLama.Abstractions.IContextParams.Embeddings"/> instead.
+        /// </remarks>
         public void SetEmbeddings(bool value)
         {
             llama_set_embeddings(this, value);
+            _outputsEverything = value;
         }
         #endregion
 
@@ -550,14 +590,18 @@ namespace LLama.Native
         /// Tokens' order is based on their order in the LlamaBatch (so, first tokens are first, etc).<br/>
         /// This is helpful when requesting logits for many tokens in a sequence, or want to decode multiple sequences in one go.
         /// </param>
-        /// <returns></returns>
+        /// <returns>The logits, valid until the next decode. The length is not checked against the number of rows which exist.</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if this context or its model has been disposed.</exception>
         public Span<float> GetLogits(int numTokens = 1)
         {
             var model = ThrowIfDisposed();
 
             unsafe
             {
-                var logits = llama_get_logits(this);
+                float* logits;
+                lock (OutputsLock)
+                    logits = llama_get_logits(this);
+
                 return new Span<float>(logits, model.Vocab.Count * numTokens);
             }
         }
@@ -565,15 +609,21 @@ namespace LLama.Native
         /// <summary>
         /// Logits for the ith token. Equivalent to: llama_get_logits(ctx) + i*n_vocab
         /// </summary>
-        /// <param name="i"></param>
-        /// <returns></returns>
+        /// <remarks>This can be called by several threads at the same time. If the results are not ready yet then it waits for them.</remarks>
+        /// <param name="i">Index of a token in the last batch which asked for logits. Negative numbers count from the last output (-1).</param>
+        /// <returns>One logit for every token in the vocabulary, valid until the next decode.</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if this context or its model has been disposed.</exception>
+        /// <exception cref="GetLogitsInvalidIndexException">Thrown if there are no logits for this token.</exception>
         public Span<float> GetLogitsIth(int i)
         {
             var model = ThrowIfDisposed();
 
             unsafe
             {
-                var logits = llama_get_logits_ith(this, i);
+                float* logits;
+                lock (OutputsLock)
+                    logits = llama_get_logits_ith(this, i);
+
                 if (logits == null)
                     throw new GetLogitsInvalidIndexException(i);
 
@@ -587,14 +637,19 @@ namespace LLama.Native
         /// Get the embeddings for the ith sequence.
         /// Equivalent to: llama_get_embeddings(ctx) + ctx->output_ids[i]*n_embd
         /// </summary>
+        /// <param name="pos">Index of a token in the last batch which has an output.</param>
         /// <returns>A pointer to the first float in an embedding, length = ctx.EmbeddingSize</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if this context or its model has been disposed.</exception>
         public Span<float> GetEmbeddingsIth(LLamaPos pos)
         {
             var model = ThrowIfDisposed();
 
             unsafe
             {
-                var embd = llama_get_embeddings_ith(this, pos.Value);
+                float* embd;
+                lock (OutputsLock)
+                    embd = llama_get_embeddings_ith(this, pos.Value);
+
                 Debug.Assert(embd != null);
                 return new Span<float>(embd, model.EmbeddingSize);
             }
@@ -604,14 +659,19 @@ namespace LLama.Native
         /// Get the embeddings for the a specific sequence.
         /// Equivalent to: llama_get_embeddings(ctx) + ctx->output_ids[i]*n_embd
         /// </summary>
+        /// <param name="seq">A sequence which was part of the last batch.</param>
         /// <returns>A pointer to the first float in an embedding, length = ctx.EmbeddingSize</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if this context or its model has been disposed.</exception>
         public Span<float> GetEmbeddingsSeq(LLamaSeqId seq)
         {
             var model = ThrowIfDisposed();
 
             unsafe
             {
-                var embd = llama_get_embeddings_seq(this, seq);
+                float* embd;
+                lock (OutputsLock)
+                    embd = llama_get_embeddings_seq(this, seq);
+
                 Debug.Assert(embd != null);
                 return new Span<float>(embd, model.EmbeddingSize);
             }
@@ -670,15 +730,53 @@ namespace LLama.Native
         }
 
         /// <summary>
+        /// Wait until the outputs of the last decode or encode can be read immediately. The wait is otherwise hidden in the first
+        /// read, on whichever thread happens to do it.
+        /// </summary>
+        /// <remarks>
+        /// Unlike <see cref="Synchronize"/> this does not take the inference lock, because that would stop every other context from
+        /// starting its work until this one is finished. Reading an output waits without the lock as well, so this adds no new kind of
+        /// concurrency.
+        /// </remarks>
+        /// <exception cref="ObjectDisposedException">Thrown if this context has been disposed.</exception>
+        internal void WaitForOutputs()
+        {
+            unsafe
+            {
+                // Preferred over `llama_synchronize` because it also puts the outputs into the order of the batch, which is the only other
+                // work left for the first read. The result is null if this context has embeddings but no logits, and that is fine.
+                lock (OutputsLock)
+                    _ = llama_get_logits(this);
+            }
+        }
+
+        /// <summary>
+        /// Refuse a batch with more outputs than llama.cpp has reserved memory for. Submitting it would terminate the process.
+        /// </summary>
+        /// <param name="items">Number of tokens or embeddings in the batch.</param>
+        /// <param name="outputs">How many of them ask for an output.</param>
+        /// <exception cref="ArgumentException">Thrown if the batch has too many outputs.</exception>
+        private void ThrowIfTooManyOutputs(int items, int outputs)
+        {
+            if (_outputsEverything)
+                outputs = items;
+
+            if (outputs > _outputsMax)
+                throw new ArgumentException($"The batch asks for {outputs} outputs, but this context was created with room for {_outputsMax}. Use a higher `OutputsMax` in the context params", "batch");
+        }
+
+        /// <summary>
         /// Processes a batch of tokens with the encoder part of the encoder-decoder model. Stores the encoder output
         /// internally for later use by the decoder cross-attention layers.
         /// </summary>
-        /// <param name="batch"></param>
+        /// <param name="batch">The tokens to encode, nothing happens if there are none.</param>
         /// <returns>0 = success <br />&lt; 0 = error (the memory state is restored to the state before this call)</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch has more tokens than <see cref="LLama.Abstractions.IContextParams.OutputsMax"/> allows, because an encoder outputs all of them.</exception>
         public DecodeResult Encode(LLamaBatch batch)
         {
             if (batch.TokenCount == 0)
                 return DecodeResult.Ok;
+            ThrowIfTooManyOutputs(batch.TokenCount, batch.TokenCount);
 
             lock (GlobalInferenceLock)
                 using (batch.ToNativeBatch(out var nb))
@@ -699,10 +797,14 @@ namespace LLama.Native
         ///   -1 - invalid input batch
         /// &lt; -1 - fatal error (processed ubatches will remain in the context's memory)
         /// </summary>
+        /// <param name="batch">The tokens to decode, nothing happens if there are none.</param>
+        /// <returns>The status, anything but <see cref="DecodeResult.Ok"/> means that there are no outputs. A GPU may still be working when this returns.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch asks for more logits than <see cref="LLama.Abstractions.IContextParams.OutputsMax"/> allows.</exception>
         public DecodeResult Decode(LLamaBatch batch)
         {
             if (batch.TokenCount == 0)
                 return DecodeResult.Ok;
+            ThrowIfTooManyOutputs(batch.TokenCount, batch.OutputCount);
 
             lock (GlobalInferenceLock)
                 using (batch.ToNativeBatch(out var nb))
@@ -763,10 +865,14 @@ namespace LLama.Native
         ///   -1 - invalid input batch
         /// &lt; -1 - fatal error (processed ubatches will remain in the context's memory)
         /// </summary>
+        /// <param name="batch">The embeddings to decode, nothing happens if there are none.</param>
+        /// <returns>The status, anything but <see cref="DecodeResult.Ok"/> means that there are no outputs. A GPU may still be working when this returns.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch asks for more logits than <see cref="LLama.Abstractions.IContextParams.OutputsMax"/> allows.</exception>
         public DecodeResult Decode(LLamaBatchEmbeddings batch)
         {
             if (batch.EmbeddingsCount == 0)
                 return DecodeResult.Ok;
+            ThrowIfTooManyOutputs(batch.EmbeddingsCount, batch.OutputCount);
             
             lock (GlobalInferenceLock)
                 using (batch.ToNativeBatch(out var nb))
@@ -878,7 +984,11 @@ namespace LLama.Native
         /// <summary>
         /// Clear the memory
         /// </summary>
-        /// <param name="data">If true, the data buffers will also be cleared together with the metadata</param>
+        /// <param name="data">
+        /// If true, the data buffers will also be cleared together with the metadata. That writes all of the KV cache, so it takes longer
+        /// the larger the context is (5ms on a GPU and 16ms on a CPU for a 1B model with a context size of 8192). The metadata alone is
+        /// enough to start over, unless a decode has left NaN in the memory.
+        /// </param>
         public void MemoryClear(bool data = true)
         {
             NativeApi.llama_memory_clear(llama_get_memory(this), data);

@@ -13,8 +13,8 @@ namespace LLama.Extensions
         /// <summary>
         /// Convert the given `IModelParams` into a `LLamaContextParams`
         /// </summary>
-        /// <param name="params"></param>
-        /// <param name="result"></param>
+        /// <param name="params">The parameters to convert. Everything which is not set gets the default of llama.cpp, apart from the number of threads (half of the logical processors).</param>
+        /// <param name="result">The parameters for llama.cpp.</param>
         /// <returns></returns>
         /// <exception cref="FileNotFoundException"></exception>
         /// <exception cref="ArgumentException"></exception>
@@ -28,7 +28,8 @@ namespace LLama.Extensions
             result.n_ubatch = @params.UBatchSize;
             result.n_seq_max = @params.SeqMax;
             result.n_rs_seq = @params.RecurrentRollbackSnapshots;
-            result.n_outputs_max = 0; // 0 = n_batch
+            // 0 = n_batch. Otherwise there has to be room for one output per sequence, llama.cpp terminates the process if there is not.
+            result.n_outputs_max = @params.OutputsMax is { } outputsMax ? Math.Max(outputsMax, Math.Max(@params.SeqMax, 1u)) : 0;
             result.embeddings = @params.Embeddings;
             result.rope_freq_base = @params.RopeFrequencyBase ?? 0;
             result.rope_freq_scale = @params.RopeFrequencyScale ?? 0;

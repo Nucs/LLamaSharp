@@ -41,6 +41,9 @@ namespace LLama.Common
         public uint RecurrentRollbackSnapshots { get; set; } = 0;
 
         /// <inheritdoc />
+        public uint? OutputsMax { get; set; }
+
+        /// <inheritdoc />
         public string ModelPath { get; set; }
 
         /// <inheritdoc />

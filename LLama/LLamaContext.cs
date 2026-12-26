@@ -77,11 +77,27 @@ namespace LLama
         /// <summary>
         /// Create a new LLamaContext for the given LLamaWeights
         /// </summary>
-        /// <param name="model"></param>
-        /// <param name="params"></param>
-        /// <param name="logger"></param>
-        /// <exception cref="ObjectDisposedException"></exception>
+        /// <param name="model">The weights to create a context for.</param>
+        /// <param name="params">The parameters for the context. The context size and <see cref="IContextParams.OutputsMax"/> decide how much memory it takes.</param>
+        /// <param name="logger">Logger for this context.</param>
+        /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
+        /// <exception cref="LLama.Exceptions.RuntimeError">Thrown if llama.cpp cannot create the context, usually because there is not enough memory.</exception>
         public LLamaContext(LLamaWeights model, IContextParams @params, ILogger? logger = null)
+            : this(model, @params, ToNativeParams(@params), logger)
+        {
+        }
+
+        /// <summary>
+        /// Create a new LLamaContext for a single purpose, which allows it to use native parameters that would not suit every use of a
+        /// context (for example reserving memory for fewer outputs).
+        /// </summary>
+        /// <param name="model">The weights to create a context for.</param>
+        /// <param name="params">The parameters which were asked for. <see cref="Params"/> returns these, not the adjusted ones.</param>
+        /// <param name="nativeParams">The parameters which llama.cpp gets, normally <paramref name="params"/> with a few changes.</param>
+        /// <param name="logger">Logger for this context.</param>
+        /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
+        /// <exception cref="LLama.Exceptions.RuntimeError">Thrown if llama.cpp cannot create the context, usually because there is not enough memory.</exception>
+        internal LLamaContext(LLamaWeights model, IContextParams @params, LLamaContextParams nativeParams, ILogger? logger)
         {
             if (model.NativeHandle.IsClosed)
                 throw new ObjectDisposedException("Cannot create context, model weights have been disposed");
@@ -91,10 +107,20 @@ namespace LLama
             _logger = logger;
             Encoding = @params.Encoding;
 
-            @params.ToLlamaContextParams(out var lparams);
-            NativeHandle = SafeLLamaContextHandle.Create(model.NativeHandle, lparams);
+            NativeHandle = SafeLLamaContextHandle.Create(model.NativeHandle, nativeParams);
 
             Vocab = model.Vocab;
+        }
+
+        /// <summary>
+        /// Convert the parameters inside of an expression, which a constructor initializer needs.
+        /// </summary>
+        /// <param name="params">The parameters to convert.</param>
+        /// <returns>The equivalent parameters for llama.cpp.</returns>
+        private static LLamaContextParams ToNativeParams(IContextParams @params)
+        {
+            @params.ToLlamaContextParams(out var result);
+            return result;
         }
 
         /// <summary>
@@ -367,12 +393,28 @@ namespace LLama
         }
 
         /// <summary>
+        /// Run the encoder on the thread pool.
         /// </summary>
-        /// <param name="batch"></param>
-        /// <param name="cancellationToken"></param>
+        /// <remarks>
+        /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
+        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// (which may be a UI thread).
+        /// </remarks>
+        /// <param name="batch">The tokens to encode. Do not modify this batch before the task has completed.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
+        /// <returns>A task with the result, anything but <see cref="EncodeResult.Ok"/> means that there are no outputs.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch is larger than <see cref="BatchSize"/>, or than <see cref="IContextParams.OutputsMax"/>.</exception>
+        /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<EncodeResult> EncodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() => Encode(batch), cancellationToken);
+            return Task.Run(() =>
+            {
+                var result = Encode(batch);
+                if (result == EncodeResult.Ok)
+                    NativeHandle.WaitForOutputs();
+
+                return result;
+            }, cancellationToken);
         }
 
         /// <summary>
@@ -389,12 +431,31 @@ namespace LLama
         }
 
         /// <summary>
+        /// Decode a batch of tokens on the thread pool.
         /// </summary>
-        /// <param name="batch"></param>
-        /// <param name="cancellationToken"></param>
+        /// <remarks>
+        /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
+        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// (which may be a UI thread).
+        /// </remarks>
+        /// <param name="batch">The tokens to decode. Do not modify this batch before the task has completed.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
+        /// <returns>A task with the result, anything but <see cref="DecodeResult.Ok"/> means that there are no outputs.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch is larger than <see cref="BatchSize"/>, or asks for more logits than <see cref="IContextParams.OutputsMax"/> allows.</exception>
+        /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() => Decode(batch), cancellationToken);
+            return Task.Run(() =>
+            {
+                var result = Decode(batch);
+
+                // If there is nothing to read then there is nothing to wait for. This is the case for all but the last batch of a long
+                // prompt, and several GPUs can work on consecutive batches at the same time.
+                if (result == DecodeResult.Ok && batch.OutputCount > 0)
+                    NativeHandle.WaitForOutputs();
+
+                return result;
+            }, cancellationToken);
         }
 
         /// <summary>
@@ -411,28 +472,61 @@ namespace LLama
         }
 
         /// <summary>
+        /// Decode a batch of embeddings on the thread pool.
         /// </summary>
-        /// <param name="batch"></param>
-        /// <param name="cancellationToken"></param>
+        /// <remarks>
+        /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
+        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// (which may be a UI thread).
+        /// </remarks>
+        /// <param name="batch">The embeddings to decode. Do not modify this batch before the task has completed.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
+        /// <returns>A task with the result, anything but <see cref="DecodeResult.Ok"/> means that there are no outputs.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch is larger than <see cref="BatchSize"/>, or asks for more logits than <see cref="IContextParams.OutputsMax"/> allows.</exception>
+        /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatchEmbeddings batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() => Decode(batch), cancellationToken);
+            return Task.Run(() =>
+            {
+                var result = Decode(batch);
+
+                // If there is nothing to read then there is nothing to wait for
+                if (result == DecodeResult.Ok && batch.OutputCount > 0)
+                    NativeHandle.WaitForOutputs();
+
+                return result;
+            }, cancellationToken);
         }
 
         /// <summary>
+        /// Decode any number of tokens on the thread pool, one <see cref="BatchSize"/> at a time. Only the last token gets logits.
         /// </summary>
-        /// <param name="tokens"></param>
-        /// <param name="id"></param>
-        /// <param name="batch"></param>
-        /// <param name="n_past"></param>
-        /// <param name="cancellationToken"></param>
+        /// <remarks>
+        /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
+        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// (which may be a UI thread).
+        /// </remarks>
+        /// <param name="tokens">The tokens to decode. Do not modify this list before the task has completed.</param>
+        /// <param name="id">The sequence to add the tokens to.</param>
+        /// <param name="batch">
+        /// Batch to submit the tokens with, its contents are replaced. Afterwards it contains the last tokens, so the logits are at index
+        /// <c>batch.TokenCount - 1</c>.
+        /// </param>
+        /// <param name="n_past">Position of the first token.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
         /// <returns>A tuple, containing the decode result, the number of tokens that have <b>not</b> been decoded yet and the total number of tokens that have been decoded.</returns>
+        /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<(DecodeResult, int, int)> DecodeAsync(List<LLamaToken> tokens, LLamaSeqId id, LLamaBatch batch, int n_past, CancellationToken cancellationToken = default)
         {
             return Task.Run(() =>
             {
                 var past = n_past;
                 var res = NativeHandle.Decode(tokens, id, batch, ref past);
+
+                // Without tokens nothing has been decoded, so there is nothing to wait for either
+                if (res.Item1 == DecodeResult.Ok && tokens.Count > 0)
+                    NativeHandle.WaitForOutputs();
+
                 return (res.Item1, res.Item2, past);
             }, cancellationToken);
         }

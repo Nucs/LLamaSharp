@@ -151,6 +151,41 @@ public sealed class LLamaEmbedderTests
         Assert.All(expectedCat.Zip(results[2].Single()), e => Assert.Equal(e.First, e.Second, 0.001));
     }
 
+    /// <summary>
+    /// A model with a memory leaves the previous input behind in a context which is kept alive. The next result must not depend on it, not
+    /// even if that input made the model overflow and the memory is full of NaN.
+    /// </summary>
+    [Fact]
+    public async Task KeepContextAliveForgetsPreviousInput()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string text = "The cat is cute";
+        var @params = new ModelParams(Constants.GenerativeModelPath2)
+        {
+            ContextSize = 64,
+            Threads = 4,
+            GpuLayerCount = Constants.CIGpuLayerCount,
+            PoolingType = LLamaPoolingType.Mean,
+
+            // Without flash attention masked cells still take part in the calculation, so NaN in a cell which is not in use has an effect
+            FlashAttention = false,
+        };
+        using var weights = LLamaWeights.LoadFromFile(@params);
+        using var onDemand = new LLamaEmbedder(weights, @params);
+        using var keepAlive = new LLamaEmbedder(weights, @params, keepContextAlive: true);
+        var expected = (await onDemand.GetEmbeddings(text, ct)).Single();
+        Assert.All(expected, x => Assert.True(float.IsFinite(x)));
+
+        await keepAlive.GetEmbeddings("A much longer text, which uses more cells of the memory than the one about the cat does", ct);
+        Assert.Equal(expected, (await keepAlive.GetEmbeddings(text, ct)).Single());
+
+        await keepAlive.GetEmbeddings("A much longer text, which uses more cells of the memory than the one about the cat does", ct);
+        StatelessExecutorContextTests.FillMemoryWithNaN(keepAlive.Context);
+        var overflowed = (await keepAlive.GetEmbeddings(text, ct)).Single();
+        _testOutputHelper.WriteLine($"NaN in unused cells affects the result: {float.IsNaN(overflowed[0])}");
+        Assert.Equal(expected, (await keepAlive.GetEmbeddings(text, ct)).Single());
+    }
+
     [Fact]
     public async Task DisposedEmbedderThrowsObjectDisposedException()
     {

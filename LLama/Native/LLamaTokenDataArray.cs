@@ -221,5 +221,30 @@ namespace LLama.Native
 
             return handle;
         }
+
+        /// <summary>
+        /// Create a view over candidates which do not live on the GC heap or are already pinned, for example a <c>stackalloc</c> buffer.
+        /// This takes no GC handle, but nothing keeps the memory alive: the view must not outlive it.
+        /// </summary>
+        /// <param name="data">First candidate.</param>
+        /// <param name="count">Number of candidates.</param>
+        /// <param name="sorted">
+        /// Whether the most likely candidate comes first. Samplers trust this blindly, so passing true for unsorted candidates makes them
+        /// keep the wrong tokens.
+        /// </param>
+        /// <returns>A view in which no token has been selected yet.</returns>
+        internal static unsafe LLamaTokenDataArrayNative Create(LLamaTokenData* data, int count, bool sorted)
+        {
+            return new LLamaTokenDataArrayNative
+            {
+                _data = data,
+                _size = (ulong)count,
+
+                // The same starting point as llama_sampler_sample. If no sampler selects a token this is not a valid index, instead of
+                // looking as if the first token had been selected.
+                _selected = -1,
+                Sorted = sorted
+            };
+        }
     }
 }

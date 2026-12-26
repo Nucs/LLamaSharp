@@ -40,6 +40,21 @@ public interface IContextParams
     uint RecurrentRollbackSnapshots { get; }
 
     /// <summary>
+    /// Maximum number of tokens in one batch which can have logits or embeddings (null = <see cref="BatchSize"/>) (n_outputs_max)
+    /// </summary>
+    /// <remarks>
+    /// The memory for this is reserved when the context is created, and it is most of the compute buffer: with 128k tokens in the
+    /// vocabulary and a batch size of 512 it makes every context 200MB larger, which is VRAM if the model is on the GPU. Generating text
+    /// only takes one output per sequence, so set this to <see cref="SeqMax"/> to save the memory. With a GPU that also makes the first
+    /// response of every context faster, by about 60ms on a desktop GPU.
+    /// <br />
+    /// Leave it unset if a batch can ask for the logits of a whole prompt, or if <see cref="Embeddings"/> is set (every token is an
+    /// output then). Decoding a batch with too many outputs throws an exception. Lower values than <see cref="SeqMax"/> have the same
+    /// effect as <see cref="SeqMax"/>.
+    /// </remarks>
+    uint? OutputsMax { get; }
+
+    /// <summary>
     /// If true, extract embeddings (together with logits).
     /// </summary>
     bool Embeddings { get; }

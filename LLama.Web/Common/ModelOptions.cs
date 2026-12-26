@@ -44,6 +44,9 @@ namespace LLama.Web.Common
         public uint RecurrentRollbackSnapshots { get; set; } = 0;
 
         /// <inheritdoc />
+        public uint? OutputsMax { get; set; }
+
+        /// <inheritdoc />
         public bool Embeddings { get; set; }
 
         /// <inheritdoc />

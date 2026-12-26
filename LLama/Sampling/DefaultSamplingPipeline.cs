@@ -124,6 +124,18 @@ public class DefaultSamplingPipeline
     /// </summary>
     private SafeLLamaSamplerChainHandle? _grammarChain;
 
+    /// <summary>
+    /// How many of the most likely tokens have to be passed to the sampling chain to get the same result as passing all of them, or
+    /// zero if any token may be needed. This describes the current chain, so it is zero until there is one.
+    /// </summary>
+    internal int ShortlistLength { get; private set; }
+
+    /// <summary>
+    /// Whether the chain may be told that the shortlist is sorted. The logit bias stage changes logits without telling the stages after
+    /// it, so top-k would trust an order which is no longer true.
+    /// </summary>
+    private bool _shortlistStaysSorted;
+
 
     private static readonly Random RandomSeedGenerator = new();
     private static uint GetRandomSeed()
@@ -139,6 +151,9 @@ public class DefaultSamplingPipeline
 
         _grammarChain?.Dispose();
         _grammarChain = null;
+
+        // This describes the chain which is gone now. If the pipeline is used again then the next chain may have other biases.
+        ShortlistLength = 0;
     }
 
     /// <inheritdoc />
@@ -202,14 +217,119 @@ public class DefaultSamplingPipeline
 
         chain.AddDistributionSampler(Seed);
 
+        // This has to describe the chain which was just created: the biases are copied into it, so later changes do not count
+        ShortlistLength = GetShortlistLength();
+        _shortlistStaysSorted = LogitBias.Count == 0;
+
         return chain;
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Work out how many of the most likely tokens the chain needs to see. Top-k only keeps <see cref="TopK"/> tokens, but the stages
+    /// before it can push some of the most likely tokens out of the top k, and then tokens from further down move up.
+    /// </summary>
+    /// <returns>The number of tokens needed, or zero if the chain has to see the whole vocabulary.</returns>
+    private int GetShortlistLength()
+    {
+        // A derived class may have built a different chain, and without top-k any token can be selected
+        if (GetType() != typeof(DefaultSamplingPipeline) || TopK <= 0)
+            return 0;
+
+        // Every token which is made less likely can drop out of the top k, so look one place further down for each of them. That does
+        // not work for a stage which makes tokens _more_ likely, because it can lift a token from anywhere into the top k. The
+        // conditions are written so that NaN also ends up using the whole vocabulary.
+        long length = TopK;
+        foreach (var bias in LogitBias)
+        {
+            if (!(bias.Value <= 0))
+                return 0;
+            length++;
+        }
+
+        if (PenaltyCount > 0 && (RepeatPenalty != 1 || FrequencyPenalty != 0 || PresencePenalty != 0))
+        {
+            if (!(RepeatPenalty >= 1 && FrequencyPenalty >= 0 && PresencePenalty >= 0))
+                return 0;
+            length += PenaltyCount;
+        }
+
+        return length <= TopLogits.MaxCount ? (int)length : 0;
+    }
+
+    /// <summary>
+    /// Sample from the most likely tokens only. This selects the same token as running the chain over the whole vocabulary, without
+    /// first copying the whole vocabulary.
+    /// </summary>
+    /// <param name="ctx">The context being sampled from.</param>
+    /// <param name="index">Index of the logits to use.</param>
+    /// <param name="token">The token which was selected and accepted, if this returns true.</param>
+    /// <returns>False if the whole vocabulary is needed. Nothing has been sampled or accepted in that case.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if the context or its model has been disposed.</exception>
+    /// <exception cref="LLama.Exceptions.GetLogitsInvalidIndexException">Thrown if there are no logits at <paramref name="index"/>.</exception>
+    private bool TrySampleShortlist(SafeLLamaContextHandle ctx, int index, out LLamaToken token)
+    {
+        token = default;
+        if (ShortlistLength == 0 || ctx.UsesBackendSampling)
+            return false;
+
+        Span<LLamaTokenData> shortlist = stackalloc LLamaTokenData[ShortlistLength];
+        var count = TopLogits.Select(ctx.GetLogitsIth(index), shortlist);
+        if (count == 0)
+            return false;
+
+        unsafe
+        {
+            fixed (LLamaTokenData* data = shortlist)
+            {
+                var candidates = LLamaTokenDataArrayNative.Create(data, count, _shortlistStaysSorted);
+                Apply(ctx, ref candidates);
+                token = candidates.Data[checked((int)candidates.Selected)].ID;
+            }
+        }
+
+        Accept(token);
+        return true;
+    }
+
+    /// <summary>
+    /// Get the candidates which the sampling chain needs to see: a shortlist if that is enough, otherwise the whole vocabulary.
+    /// </summary>
+    /// <param name="ctx">The context being sampled from.</param>
+    /// <param name="index">Index of the logits to use.</param>
+    /// <param name="buffer">Memory for the candidates, must be large enough for the whole vocabulary.</param>
+    /// <returns>The candidates, stored at the start of <paramref name="buffer"/>.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if the context or its model has been disposed.</exception>
+    /// <exception cref="LLama.Exceptions.GetLogitsInvalidIndexException">Thrown if there are no logits at <paramref name="index"/>.</exception>
+    private LLamaTokenDataArray CreateCandidates(SafeLLamaContextHandle ctx, int index, Memory<LLamaTokenData> buffer)
+    {
+        var logits = ctx.GetLogitsIth(index);
+
+        // A tiny vocabulary can be shorter than the shortlist
+        var length = Math.Min(ShortlistLength, logits.Length);
+        var count = TopLogits.Select(logits, buffer.Span.Slice(0, length));
+
+        return count > 0
+             ? new LLamaTokenDataArray(buffer.Slice(0, count), _shortlistStaysSorted)
+             : LLamaTokenDataArray.Create(logits, buffer);
+    }
+
+    /// <summary>
+    /// Select the next token with the configured samplers and accept it.
+    /// </summary>
+    /// <remarks>
+    /// Cheap as long as <see cref="TopK"/> is set, because then only the most likely tokens are considered. Two settings make this
+    /// slower by an order of magnitude or more for a large vocabulary: a <see cref="TopK"/> of zero, and a <see cref="Grammar"/>
+    /// together with <see cref="GrammarOptimizationMode.None"/>.
+    /// </remarks>
+    /// <param name="ctx">The context being sampled from.</param>
+    /// <param name="index">Index of the logits to use, see <see cref="SafeLLamaContextHandle.GetLogitsIth"/>.</param>
+    /// <returns>The selected token.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if the context or its model has been disposed.</exception>
+    /// <exception cref="LLama.Exceptions.GetLogitsInvalidIndexException">Thrown if there are no logits at <paramref name="index"/>.</exception>
     public override LLamaToken Sample(SafeLLamaContextHandle ctx, int index)
     {
         if (Grammar == null)
-            return base.Sample(ctx, index);
+            return TrySampleShortlist(ctx, index, out var sampled) ? sampled : base.Sample(ctx, index);
 
         // Create a chain with the grammar
         _grammarChain ??= CreateGrammarChain(ctx);
@@ -222,7 +342,7 @@ public class DefaultSamplingPipeline
         if (GrammarOptimization != GrammarOptimizationMode.None)
         {
             // Basic optimization : Apply the grammar to the selected token and check if it's valid
-            using (LLamaTokenDataArrayNative.Create(LLamaTokenDataArray.Create(ctx.GetLogitsIth(index), bufferVocabSize.Memory), out var nativeAll))
+            using (LLamaTokenDataArrayNative.Create(CreateCandidates(ctx, index, bufferVocabSize.Memory), out var nativeAll))
             {
                 // Apply the chain without the grammar to select one token which may or may not be valid
                 Apply(ctx, ref nativeAll);

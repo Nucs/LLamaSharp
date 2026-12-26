@@ -28,6 +28,12 @@ public class LLamaBatchEmbeddings
     internal int LogitPositionCount => _logitPositions.Count;
 
     /// <summary>
+    /// The number of embeddings which ask for logits. Unlike <see cref="LogitPositionCount"/> this counts an embedding once if it
+    /// belongs to several sequences, which makes it the number of rows llama.cpp needs memory for.
+    /// </summary>
+    internal int OutputCount { get; private set; }
+
+    /// <summary>
     /// Size of an individual embedding
     /// </summary>
     public int EmbeddingDimensions { get; }
@@ -104,6 +110,14 @@ public class LLamaBatchEmbeddings
     }
     #endregion
 
+    /// <summary>
+    /// Expose this batch to llama.cpp without copying it. The native view points straight into the managed arrays, so it is
+    /// only valid until the returned pins are disposed, and this batch must not be modified before then (growing it would
+    /// replace the arrays which the view points at).
+    /// </summary>
+    /// <remarks>The cost depends on <see cref="EmbeddingsCount"/>, not on capacity.</remarks>
+    /// <param name="batch">Native view of this batch.</param>
+    /// <returns>The pins which keep the arrays in place, dispose this as soon as the native call returns.</returns>
     internal GroupDisposable ToNativeBatch(out LLamaNativeBatch batch)
     {
         // This group holds all of the memory pins
@@ -124,8 +138,9 @@ public class LLamaBatchEmbeddings
                 tokens = null,
             };
             
-            // Create pointers to each of the arrays in turns
-            for (var i = 0; i < _sequenceIdsPtrs.Length; i++)
+            // Create pointers to each of the arrays in turns. llama.cpp never looks past n_tokens, so pinning the unused capacity
+            // would only cost GC handles.
+            for (var i = 0; i < EmbeddingsCount; i++)
                 _sequenceIdsPtrs[i] = (IntPtr)group.Add(_sequenceIds[i].AsMemory().Pin()).Pointer;
         }
         
@@ -221,6 +236,7 @@ public class LLamaBatchEmbeddings
         // Store this position in the logits lookup if necessary
         if (logits)
         {
+            OutputCount++;
             foreach (var sequence in sequences)
                 _logitPositions.Add((sequence, EmbeddingsCount));
         }
@@ -253,11 +269,16 @@ public class LLamaBatchEmbeddings
     #endregion
 
     /// <summary>
-    /// Set EmbeddingsCount to zero for this batch
+    /// Empty this batch so it can be filled again. The capacity is kept, so clearing and refilling one batch is cheaper than
+    /// creating a new one for every decode.
     /// </summary>
     public void Clear()
     {
         EmbeddingsCount = 0;
+        OutputCount = 0;
+
+        // Otherwise this list grows for as long as the batch is reused, and refers to embeddings which are gone
+        _logitPositions.Clear();
     }
     
     /// <summary>

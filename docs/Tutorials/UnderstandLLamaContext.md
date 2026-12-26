@@ -20,6 +20,11 @@ public interface IContextParams
     uint BatchSize { get; }
 
     /// <summary>
+    /// Maximum number of tokens in one batch which can have logits or embeddings (null = BatchSize) (n_outputs_max)
+    /// </summary>
+    uint? OutputsMax { get; }
+
+    /// <summary>
     /// Seed for the random number generator (seed)
     /// </summary>
     uint Seed { get; }
@@ -117,6 +122,18 @@ public interface IContextParams
 }
 ```
 
+
+By default a context reserves memory for the logits of every token in a batch, although generating text only needs the logits of the last token. With a vocabulary of 128k tokens and the default batch size that is 200MB, and on a GPU it also delays the first response of the context. If you only generate text then set `OutputsMax` to the number of sequences (`SeqMax`, which is 1 by default):
+
+```cs
+var parameters = new ModelParams("<modelPath>")
+{
+    GpuLayerCount = 99,
+    OutputsMax = 1,
+};
+```
+
+On a desktop GPU this shortened the time to the first token from 98ms to 31ms for a 1B model, and from 110ms to 53ms for a 3B model. Do not set it if you need the logits of several tokens of a sequence, or embeddings. Decoding throws an exception if there are more outputs than that.
 
 `LLamaContext` has its state, which could be saved and loaded.
 

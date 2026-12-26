@@ -96,6 +96,12 @@ namespace LLama
         private readonly StreamingTokenDecoder _decoder;
 
         /// <summary>
+        /// Submits the tokens of every inference step, so that generating a token does not have to allocate a new batch. Clear it at the start
+        /// of a step even if nothing is going to be decoded: the logits to sample from are found with its token count.
+        /// </summary>
+        private protected LLamaBatch Batch { get; } = new();
+
+        /// <summary>
         /// Initialize a stateful executor bound to a specific context.
         /// </summary>
         /// <param name="context">LLama context used for all native interactions.</param>

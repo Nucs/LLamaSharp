@@ -22,6 +22,7 @@ namespace LLama.Unittest
                 ContextSize = 42,
                 GpuLayerCount = 111,
                 MoeCacheSize = 123456789,
+                OutputsMax = 3,
                 TensorSplits = { [0] = 3 },
                 Devices = { "Vulkan1", "CPU" },
                 MetadataOverrides =

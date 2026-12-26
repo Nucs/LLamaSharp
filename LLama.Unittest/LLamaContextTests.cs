@@ -46,6 +46,53 @@ namespace LLama.Unittest
             Assert.Equal(new LLamaToken[] { 504, 2365, 6354, 16438 }, tokens);
         }
 
+        /// <summary>
+        /// Tokenizing takes a single pass if the tokens fit into a buffer. The number of tokens must never depend on that, so compare it with
+        /// asking llama.cpp for the number of tokens first. The last text has more tokens than the buffer has room for.
+        /// </summary>
+        [Fact]
+        public void TokenizeMatchesTwoPasses()
+        {
+            var random = new Random(1);
+            var digits = string.Concat(Enumerable.Range(0, 1_100_000).Select(_ => (char)('0' + random.Next(10))));
+            var texts = new[]
+            {
+                "", " ", "a", "The quick brown fox", "\n\n\t  \r\n", "\0", "a\0b", "ß→漢字🦙🦙🦙", "\uD83E", "<|im_start|>user\nhi<|im_end|>\n",
+                new string('\u200B', 300), digits,
+            };
+
+            foreach (var text in texts)
+            {
+                foreach (var (addBos, special) in new[] { (false, false), (true, false), (true, true) })
+                    Assert.Equal(TokenizeInTwoPasses(text, addBos, special), _context.Tokenize(text, addBos, special));
+            }
+
+            Assert.True(_context.Tokenize(digits, false).Length > 1024 * 1024);
+        }
+
+        /// <summary>
+        /// Ask llama.cpp for the number of tokens, and then for the tokens.
+        /// </summary>
+        /// <param name="text">The text to convert.</param>
+        /// <param name="addBos">Whether to add the tokens which the model expects around a text.</param>
+        /// <param name="special">Whether to look for special tokens in the text.</param>
+        /// <returns>The tokens.</returns>
+        private unsafe LLamaToken[] TokenizeInTwoPasses(string text, bool addBos, bool special)
+        {
+            // There has to be at least one byte to get a pointer to
+            var bytes = System.Text.Encoding.UTF8.GetBytes(text + "\0");
+            fixed (byte* bytesPtr = bytes)
+            {
+                var vocab = _weights.Vocab.VocabNative;
+                var count = -NativeApi.llama_tokenize(vocab, bytesPtr, bytes.Length - 1, null, 0, addBos, special);
+                var tokens = new LLamaToken[count];
+                fixed (LLamaToken* tokensPtr = tokens)
+                    Assert.Equal(count, NativeApi.llama_tokenize(vocab, bytesPtr, bytes.Length - 1, tokensPtr, count, addBos, special));
+
+                return tokens;
+            }
+        }
+
         [Fact]
         public void TokenizeNewline()
         {

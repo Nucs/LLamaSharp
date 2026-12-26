@@ -31,6 +31,12 @@ public class LLamaBatch
     internal int LogitPositionCount => _logitPositions.Count;
 
     /// <summary>
+    /// The number of tokens which ask for logits. Unlike <see cref="LogitPositionCount"/> this counts a token once if it belongs to
+    /// several sequences, which makes it the number of rows llama.cpp needs memory for.
+    /// </summary>
+    internal int OutputCount { get; private set; }
+
+    /// <summary>
     /// The number of tokens in this batch
     /// </summary>
     public int TokenCount { get; private set; }
@@ -101,6 +107,17 @@ public class LLamaBatch
     }
     #endregion
 
+    /// <summary>
+    /// Expose this batch to llama.cpp without copying it. The native view points straight into the managed arrays, so it is
+    /// only valid until the returned pins are disposed, and this batch must not be modified before then (growing it would
+    /// replace the arrays which the view points at).
+    /// </summary>
+    /// <remarks>
+    /// The cost depends on <see cref="TokenCount"/>, not on capacity: a batch which once held a long prompt stays cheap to
+    /// submit when it is reused for single tokens.
+    /// </remarks>
+    /// <param name="batch">Native view of this batch.</param>
+    /// <returns>The pins which keep the arrays in place, dispose this as soon as the native call returns.</returns>
     internal GroupDisposable ToNativeBatch(out LLamaNativeBatch batch)
     {
         // Sanity checking
@@ -143,8 +160,10 @@ public class LLamaBatch
                 tokens = (LLamaToken*)group.Add(_tokens.AsMemory().Pin()).Pointer,
             };
 
-            // Create pointers to each of the arrays in turns
-            for (var i = 0; i < _sequenceIdsPtrs.Length; i++)
+            // Create pointers to each of the arrays in turns. llama.cpp never looks past n_tokens, so the unused capacity is not
+            // pinned. That matters because every pin is a GC handle: a batch grown by a 512 token prompt would otherwise take and
+            // release 512 of them for every single token generated afterwards.
+            for (var i = 0; i < TokenCount; i++)
                 _sequenceIdsPtrs[i] = (IntPtr)group.Add(_sequenceIds[i].AsMemory().Pin()).Pointer;
         }
 
@@ -159,7 +178,7 @@ public class LLamaBatch
     /// <param name="token">The token to add</param>
     /// <param name="pos">The position to add it att</param>
     /// <param name="sequences">The set of sequences to add this token to</param>
-    /// <param name="logits"></param>
+    /// <param name="logits">Whether logits should be generated for this token</param>
     /// <returns>The index that the token was added at. Use this for GetLogitsIth</returns>
     public int Add(LLamaToken token, LLamaPos pos, ReadOnlySpan<LLamaSeqId> sequences, bool logits)
     {
@@ -180,6 +199,7 @@ public class LLamaBatch
         // Store this position in the logits lookup if necessary
         if (logits)
         {
+            OutputCount++;
             foreach (var sequence in sequences)
                 _logitPositions.Add((sequence, TokenCount));
         }
@@ -254,21 +274,26 @@ public class LLamaBatch
     #endregion
 
     /// <summary>
-    /// Set TokenCount to zero for this batch
+    /// Empty this batch so it can be filled again. The capacity is kept, so clearing and refilling one batch is cheaper than
+    /// creating a new one for every decode.
     /// </summary>
+    /// <remarks>The cost depends on the number of tokens in the batch, not on its capacity.</remarks>
     public void Clear()
     {
+        // Slots past TokenCount have not been written since they were last cleared, so they are already zero
+        var used = TokenCount;
         TokenCount = 0;
+        OutputCount = 0;
 
         _logitPositions.Clear();
 
-        Array.Clear(_logits, 0, _logits.Length);
-        Array.Clear(_tokens, 0, _tokens.Length);
-        Array.Clear(_positions, 0, _positions.Length);
-        Array.Clear(_sequenceIdsPtrs, 0, _sequenceIdsPtrs.Length);
+        Array.Clear(_logits, 0, used);
+        Array.Clear(_tokens, 0, used);
+        Array.Clear(_positions, 0, used);
+        Array.Clear(_sequenceIdsPtrs, 0, used);
 
-        foreach (var seqIds in _sequenceIds)
-            Array.Clear(seqIds, 0, seqIds.Length);
+        for (var i = 0; i < used; i++)
+            Array.Clear(_sequenceIds[i], 0, _sequenceIds[i].Length);
     }
 
     /// <summary>

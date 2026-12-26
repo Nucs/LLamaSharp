@@ -211,7 +211,8 @@ namespace LLama
         /// <inheritdoc />
         protected override async Task InferInternal(IInferenceParams inferenceParams, InferStateArgs args, CancellationToken cancellationToken = default)
         {
-            var batch = new LLamaBatch();
+            var batch = Batch;
+            batch.Clear();
 
             if (_embeds.Count > 0)
             {

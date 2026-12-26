@@ -614,11 +614,12 @@ namespace LLama.Native
         /// <summary>
         /// Convert a string of text into tokens
         /// </summary>
-        /// <param name="text"></param>
-        /// <param name="addBos"></param>
-        /// <param name="encoding"></param>
+        /// <param name="text">The text to convert.</param>
+        /// <param name="addBos">Whether to add the tokens which the model expects at the start and the end of a text. Has no effect if the model does not use any.</param>
+        /// <param name="encoding">The encoding which the vocabulary of the model uses.</param>
         /// <param name="special">Allow tokenizing special and/or control tokens which otherwise are not exposed and treated as plaintext.</param>
-        /// <returns></returns>
+        /// <returns>The tokens, an empty array if there is nothing to convert.</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if the model has been disposed.</exception>
         public LLamaToken[] Tokenize(string text, bool addBos, bool special, Encoding encoding)
         {
             // Early exit if there's no work to do
@@ -629,22 +630,31 @@ namespace LLama.Native
             var bytesCount = encoding.GetByteCount(text);
             using var bytes = SpanOwner<byte>.Allocate(bytesCount + 1, AllocationMode.Clear);
 
+            // Borrow space for one token per byte, plus one at the start and one at the end. There are rarely more than that, so nearly every
+            // text can be tokenized in one go. Asking for the number of tokens first would do all of the work twice. The limit keeps a huge
+            // text from borrowing several times its own size.
+            const int maxBufferLength = 1024 * 1024;
+            using var buffer = SpanOwner<LLamaToken>.Allocate(Math.Min(bytesCount + 2, maxBufferLength));
+
             unsafe
             {
                 fixed (char* textPtr = text)
                 fixed (byte* bytesPtr = bytes.Span)
+                fixed (LLamaToken* bufferPtr = buffer.Span)
                 {
                     // Convert text into bytes
                     encoding.GetBytes(textPtr, text.Length, bytesPtr, bytes.Length);
 
-                    // Tokenize once with no output, to get the token count. Output will be negative (indicating that there was insufficient space)
-                    var count = -NativeApi.llama_tokenize(llama_model_get_vocab(this), bytesPtr, bytesCount, (LLamaToken*)IntPtr.Zero, 0, addBos, special);
+                    var count = NativeApi.llama_tokenize(llama_model_get_vocab(this), bytesPtr, bytesCount, bufferPtr, buffer.Length, addBos, special);
+                    if (count >= 0)
+                        return buffer.Span.Slice(0, count).ToArray();
 
-                    // Tokenize again, this time outputting into an array of exactly the right size
-                    var tokens = new LLamaToken[count];
+                    // Output is negative, indicating that there was insufficient space. Tokenize again, this time outputting into an array of
+                    // exactly the right size
+                    var tokens = new LLamaToken[-count];
                     fixed (LLamaToken* tokensPtr = tokens)
                     {
-                        _ = NativeApi.llama_tokenize(llama_model_get_vocab(this), bytesPtr, bytesCount, tokensPtr, count, addBos, special);
+                        _ = NativeApi.llama_tokenize(llama_model_get_vocab(this), bytesPtr, bytesCount, tokensPtr, tokens.Length, addBos, special);
                         return tokens;
                     }
                 }

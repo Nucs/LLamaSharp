@@ -206,6 +206,16 @@ public sealed class BatchedExecutor
     /// If the result is `NoKvSlot` then there is not enough memory for inference, try disposing some conversation
     /// threads and running inference again.
     /// </summary>
+    /// <remarks>
+    /// Afterwards the conversations can be sampled on several threads at the same time, if each of them has a sampling pipeline of its own.
+    /// That is worth it with many conversations: most of the time is spent reading logits from memory, one core at a time (0.5ms instead of
+    /// 1.4ms per step for 32 conversations and a vocabulary of 128k tokens). Everything else, like prompting, has to be done by one thread.
+    /// </remarks>
+    /// <param name="cancellation">Can only prevent inference from starting, it does not interrupt it.</param>
+    /// <returns>The result. Anything but <see cref="DecodeResult.Ok"/> leaves the batch in the queue, so that inference can be tried again.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if this executor has been disposed.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if inference is already running.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
     public async Task<DecodeResult> Infer(CancellationToken cancellation = default)
     {
         if (IsDisposed)

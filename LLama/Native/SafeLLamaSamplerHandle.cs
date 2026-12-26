@@ -59,11 +59,27 @@ public sealed class SafeLLamaSamplerChainHandle
     ///    return token;
     /// </code>
     /// </summary>
-    /// <param name="context"></param>
-    /// <param name="index"></param>
+    /// <remarks>
+    /// This hands the whole vocabulary to the first sampler, which takes longer than the sampling itself. Only one thread at a time can do
+    /// this with the same context, others have to wait.
+    /// </remarks>
+    /// <param name="context">The context to get the logits from.</param>
+    /// <param name="index">Index of a token in the last batch which asked for logits.</param>
+    /// <returns>The token which was selected.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if this sampler chain or the context has been disposed.</exception>
+    /// <exception cref="LLama.Exceptions.GetLogitsInvalidIndexException">Thrown if there are no logits at <paramref name="index"/>.</exception>
     public LLamaToken Sample(SafeLLamaContextHandle context, int index)
     {
-        return llama_sampler_sample(this, context, index);
+        // Looks up the logits in the context, which only one thread at a time can do
+        lock (context.OutputsLock)
+        {
+            // llama.cpp terminates the process if there are no logits, so ask for them first. If the token has already been selected while
+            // decoding then they do not have to exist.
+            if (!context.UsesBackendSampling)
+                _ = context.GetLogitsIth(index);
+
+            return llama_sampler_sample(this, context, index);
+        }
 
         // <summary>
         // Sample and accept a token from the idx-th output of the last evaluation
