@@ -93,7 +93,7 @@ namespace LLama
         /// <param name="params">The parameters of the context.</param>
         /// <param name="logger">Logger for this context.</param>
         /// <param name="outputsMax">
-        /// Most logits one batch can ask for, zero for all of them. llama.cpp terminates the process if a batch asks for more.
+        /// Most logits one batch can ask for, zero for all of them. Decoding a batch which asks for more is an error.
         /// </param>
         /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
         internal LLamaContext(LLamaWeights model, IContextParams @params, ILogger? logger, uint outputsMax)
@@ -414,7 +414,9 @@ namespace LLama
         /// <param name="batch">The tokens to decode, do not modify it before the task has completed.</param>
         /// <param name="cancellationToken">Can only prevent the work from starting.</param>
         /// <returns>A task with the result, there are only logits if it is <see cref="DecodeResult.Ok"/>.</returns>
-        /// <exception cref="ArgumentException">Thrown if there are more tokens than <see cref="BatchSize"/>.</exception>
+        /// <exception cref="ArgumentException">
+        /// Thrown if there are more tokens than <see cref="BatchSize"/>, or if they ask for more logits than this context has room for.
+        /// </exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
             return Task.Run(() =>

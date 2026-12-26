@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using LLama.Common;
+using LLama.Native;
 using LLama.Sampling;
 
 namespace LLama.Unittest
@@ -56,6 +57,26 @@ namespace LLama.Unittest
 
             // Check that it produced the exact same result both times
             Assert.Equal(result1, result2);
+        }
+
+        /// <summary>
+        /// The context of a stateless call only has room for one output, and applications can decode their own batches on it. llama.cpp
+        /// terminates the process if such a batch asks for more, so this has to be an exception.
+        /// </summary>
+        [Fact]
+        public void TooManyOutputsThrow()
+        {
+            using var context = new LLamaContext(_weights, _params, null, 1);
+            var tokens = new LLamaBatch();
+            var embeddings = new LLamaBatchEmbeddings(context.EmbeddingSize);
+            for (var i = 0; i < 2; i++)
+            {
+                tokens.Add(1, i, LLamaSeqId.Zero, true);
+                embeddings.Add(new float[context.EmbeddingSize], i, LLamaSeqId.Zero, true);
+            }
+
+            Assert.Throws<ArgumentException>(() => context.Decode(tokens));
+            Assert.Throws<ArgumentException>(() => context.Decode(embeddings));
         }
 
         [Fact(Skip = "Very very slow in CI")]

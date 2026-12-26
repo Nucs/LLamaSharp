@@ -91,6 +91,11 @@ namespace LLama.Native
         /// </summary>
         internal bool UsesBackendSampling { get; private set; }
 
+        /// <summary>
+        /// Most logits one batch can ask for, zero if only its size limits them.
+        /// </summary>
+        private uint _outputsMax;
+
         private SafeLlamaModelHandle? _model;
         #endregion
 
@@ -137,6 +142,9 @@ namespace LLama.Native
             var success = false;
             ctx._model.DangerousAddRef(ref success);
             ctx.UsesBackendSampling = lparams.n_samplers > 0;
+
+            // llama.cpp ignores the limit for models with an encoder
+            ctx._outputsMax = model.HasEncoder ? 0 : lparams.n_outputs_max;
 
             return ctx;
         }
@@ -705,10 +713,14 @@ namespace LLama.Native
         ///   -1 - invalid input batch
         /// &lt; -1 - fatal error (processed ubatches will remain in the context's memory)
         /// </summary>
+        /// <param name="batch">The tokens to decode.</param>
+        /// <returns>One of the results above.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch asks for more logits than this context has room for.</exception>
         public DecodeResult Decode(LLamaBatch batch)
         {
             if (batch.TokenCount == 0)
                 return DecodeResult.Ok;
+            ThrowIfTooManyOutputs(batch.LogitPositionCount);
 
             lock (GlobalInferenceLock)
                 using (batch.ToNativeBatch(out var nb))
@@ -769,14 +781,29 @@ namespace LLama.Native
         ///   -1 - invalid input batch
         /// &lt; -1 - fatal error (processed ubatches will remain in the context's memory)
         /// </summary>
+        /// <param name="batch">The embeddings to decode.</param>
+        /// <returns>One of the results above.</returns>
+        /// <exception cref="ArgumentException">Thrown if the batch asks for more logits than this context has room for.</exception>
         public DecodeResult Decode(LLamaBatchEmbeddings batch)
         {
             if (batch.EmbeddingsCount == 0)
                 return DecodeResult.Ok;
+            ThrowIfTooManyOutputs(batch.LogitPositionCount);
             
             lock (GlobalInferenceLock)
                 using (batch.ToNativeBatch(out var nb))
                     return (DecodeResult)llama_decode(this, nb);
+        }
+
+        /// <summary>
+        /// Refuse a batch which asks for more logits than the context has room for, because llama.cpp terminates the process for it.
+        /// </summary>
+        /// <param name="outputs">Number of logits the batch asks for.</param>
+        /// <exception cref="ArgumentException">Thrown if there are too many.</exception>
+        private void ThrowIfTooManyOutputs(int outputs)
+        {
+            if (_outputsMax > 0 && outputs > _outputsMax)
+                throw new ArgumentException($"The batch asks for the logits of {outputs} tokens, but this context only has room for {_outputsMax}", "batch");
         }
         #endregion
 
