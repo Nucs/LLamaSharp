@@ -63,10 +63,17 @@ namespace LLama
             _logger = logger;
             _batch = new LLamaBatch();
 
-            Context = _weights.CreateContext(_params, logger);
+            Context = CreateContext();
             Context.Dispose();
         }
 
+        /// <summary>
+        /// Create a context with room for one output per sequence, more are never read. Reserving one for every token of a batch takes 200MB
+        /// and about 40ms per call for a vocabulary of 128k tokens.
+        /// </summary>
+        /// <returns>A new context.</returns>
+        /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
+        private LLamaContext CreateContext() => new(_weights, _params, _logger, Math.Max(_params.SeqMax, 1));
 
         /// <inheritdoc />
         public async IAsyncEnumerable<string> InferAsync(string prompt, IInferenceParams? inferenceParams = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -76,7 +83,7 @@ namespace LLama
                 Context.Dispose();
 
             // Create an inference context which will be disposed when this method exits
-            using var context = _weights.CreateContext(_params, _logger);
+            using var context = CreateContext();
             Context = context;
 
             // Reset the sampling pipeline (if there is one)

@@ -86,6 +86,11 @@ namespace LLama.Native
         /// </summary>
         public SafeLlamaModelHandle.Vocabulary Vocab => ThrowIfDisposed().Vocab;
 
+        /// <summary>
+        /// Whether llama.cpp may have picked tokens while decoding, then picking one from the logits would ignore that.
+        /// </summary>
+        internal bool UsesBackendSampling { get; private set; }
+
         private SafeLlamaModelHandle? _model;
         #endregion
 
@@ -131,6 +136,7 @@ namespace LLama.Native
             ctx._model = model;
             var success = false;
             ctx._model.DangerousAddRef(ref success);
+            ctx.UsesBackendSampling = lparams.n_samplers > 0;
 
             return ctx;
         }

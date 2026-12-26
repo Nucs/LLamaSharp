@@ -77,11 +77,26 @@ namespace LLama
         /// <summary>
         /// Create a new LLamaContext for the given LLamaWeights
         /// </summary>
-        /// <param name="model"></param>
-        /// <param name="params"></param>
-        /// <param name="logger"></param>
-        /// <exception cref="ObjectDisposedException"></exception>
+        /// <param name="model">The weights to create a context for.</param>
+        /// <param name="params">The parameters of the context.</param>
+        /// <param name="logger">Logger for this context.</param>
+        /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
         public LLamaContext(LLamaWeights model, IContextParams @params, ILogger? logger = null)
+            : this(model, @params, logger, 0)
+        {
+        }
+
+        /// <summary>
+        /// Create a context which reserves memory for fewer outputs, because its owner knows how many it reads.
+        /// </summary>
+        /// <param name="model">The weights to create a context for.</param>
+        /// <param name="params">The parameters of the context.</param>
+        /// <param name="logger">Logger for this context.</param>
+        /// <param name="outputsMax">
+        /// Most logits one batch can ask for, zero for all of them. llama.cpp terminates the process if a batch asks for more.
+        /// </param>
+        /// <exception cref="ObjectDisposedException">Thrown if the weights have been disposed.</exception>
+        internal LLamaContext(LLamaWeights model, IContextParams @params, ILogger? logger, uint outputsMax)
         {
             if (model.NativeHandle.IsClosed)
                 throw new ObjectDisposedException("Cannot create context, model weights have been disposed");
@@ -92,6 +107,11 @@ namespace LLama
             Encoding = @params.Encoding;
 
             @params.ToLlamaContextParams(out var lparams);
+
+            // With embeddings every token is an output
+            if (!lparams.embeddings)
+                lparams.n_outputs_max = outputsMax;
+
             NativeHandle = SafeLLamaContextHandle.Create(model.NativeHandle, lparams);
 
             Vocab = model.Vocab;
@@ -389,12 +409,24 @@ namespace LLama
         }
 
         /// <summary>
+        /// Decode a batch on the thread pool. The task completes when the logits can be read, so reading them does not block the caller.
         /// </summary>
-        /// <param name="batch"></param>
-        /// <param name="cancellationToken"></param>
+        /// <param name="batch">The tokens to decode, do not modify it before the task has completed.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting.</param>
+        /// <returns>A task with the result, there are only logits if it is <see cref="DecodeResult.Ok"/>.</returns>
+        /// <exception cref="ArgumentException">Thrown if there are more tokens than <see cref="BatchSize"/>.</exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() => Decode(batch), cancellationToken);
+            return Task.Run(() =>
+            {
+                var result = Decode(batch);
+
+                // The GPU is still working. Wait for it here, otherwise the thread of the caller does when it reads the logits.
+                if (result == DecodeResult.Ok && batch.LogitPositionCount > 0)
+                    _ = NativeHandle.GetLogits();
+
+                return result;
+            }, cancellationToken);
         }
 
         /// <summary>
@@ -420,12 +452,14 @@ namespace LLama
         }
 
         /// <summary>
+        /// Decode any number of tokens on the thread pool. The task completes when the logits of the last one can be read, so reading them does
+        /// not block the caller.
         /// </summary>
-        /// <param name="tokens"></param>
-        /// <param name="id"></param>
-        /// <param name="batch"></param>
-        /// <param name="n_past"></param>
-        /// <param name="cancellationToken"></param>
+        /// <param name="tokens">The tokens to decode, do not modify the list before the task has completed.</param>
+        /// <param name="id">The sequence to add the tokens to.</param>
+        /// <param name="batch">Used to submit the tokens, its contents are replaced.</param>
+        /// <param name="n_past">Position of the first token.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting.</param>
         /// <returns>A tuple, containing the decode result, the number of tokens that have <b>not</b> been decoded yet and the total number of tokens that have been decoded.</returns>
         public Task<(DecodeResult, int, int)> DecodeAsync(List<LLamaToken> tokens, LLamaSeqId id, LLamaBatch batch, int n_past, CancellationToken cancellationToken = default)
         {
@@ -433,6 +467,11 @@ namespace LLama
             {
                 var past = n_past;
                 var res = NativeHandle.Decode(tokens, id, batch, ref past);
+
+                // Wait for the GPU here and not on the thread of the caller
+                if (res.Item1 == DecodeResult.Ok)
+                    _ = NativeHandle.GetLogits();
+
                 return (res.Item1, res.Item2, past);
             }, cancellationToken);
         }

@@ -124,6 +124,11 @@ public class DefaultSamplingPipeline
     /// </summary>
     private SafeLLamaSamplerChainHandle? _grammarChain;
 
+    /// <summary>
+    /// Receives the most likely tokens. Only exists if the current chain starts with top-k, because then it does not need any others.
+    /// </summary>
+    private LLamaTokenData[]? _top;
+
 
     private static readonly Random RandomSeedGenerator = new();
     private static uint GetRandomSeed()
@@ -139,6 +144,7 @@ public class DefaultSamplingPipeline
 
         _grammarChain?.Dispose();
         _grammarChain = null;
+        _top = null;
     }
 
     /// <inheritdoc />
@@ -202,14 +208,44 @@ public class DefaultSamplingPipeline
 
         chain.AddDistributionSampler(Seed);
 
+        // Only the top k tokens can be selected, so the chain does not need the others. A penalty can push a token out of them, so take one more
+        // for every token it remembers (then a seed can select another token with exactly the same logit). This does not work for anything which
+        // makes a token more likely, and for more than 128 tokens llama.cpp orders equal logits differently.
+        var penalties = RepeatPenalty != 1 || FrequencyPenalty != 0 || PresencePenalty != 0;
+        var length = TopK + (penalties ? (long)PenaltyCount : 0);
+        if (GetType() == typeof(DefaultSamplingPipeline) && LogitBias.Count == 0 && TopK > 0 && length <= 128
+            && PenaltyCount >= 0 && RepeatPenalty >= 1 && FrequencyPenalty >= 0 && PresencePenalty >= 0)
+            _top = new LLamaTokenData[Math.Min((int)length, context.Vocab.Count)];
+
         return chain;
+    }
+
+    /// <summary>
+    /// Sample like the base class, but only pass the most likely tokens to the chain instead of the whole vocabulary.
+    /// </summary>
+    /// <param name="ctx">The context being sampled from.</param>
+    /// <param name="index">Index of the logits to use.</param>
+    /// <param name="top">Receives the most likely tokens.</param>
+    /// <returns>The token which was selected.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if the context has been disposed.</exception>
+    /// <exception cref="LLama.Exceptions.GetLogitsInvalidIndexException">Thrown if there are no logits at <paramref name="index"/>.</exception>
+    private LLamaToken SampleTop(SafeLLamaContextHandle ctx, int index, LLamaTokenData[] top)
+    {
+        TopLogits.Select(ctx.GetLogitsIth(index), top);
+        using (LLamaTokenDataArrayNative.Create(new LLamaTokenDataArray(top, true), out var candidates))
+        {
+            Apply(ctx, ref candidates);
+            var token = candidates.Data[checked((int)candidates.Selected)].ID;
+            Accept(token);
+            return token;
+        }
     }
 
     /// <inheritdoc />
     public override LLamaToken Sample(SafeLLamaContextHandle ctx, int index)
     {
         if (Grammar == null)
-            return base.Sample(ctx, index);
+            return _top != null && !ctx.UsesBackendSampling ? SampleTop(ctx, index, _top) : base.Sample(ctx, index);
 
         // Create a chain with the grammar
         _grammarChain ??= CreateGrammarChain(ctx);

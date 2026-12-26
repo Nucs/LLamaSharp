@@ -32,6 +32,11 @@
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
   </PropertyGroup>
 
+  <!-- The SDK only optimizes a configuration which is named Release -->
+  <PropertyGroup Condition="'$(Configuration)' == 'GPU'">
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
   <PropertyGroup>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <GenerateDocumentationFile>True</GenerateDocumentationFile>

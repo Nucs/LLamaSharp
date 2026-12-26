@@ -101,6 +101,11 @@ public class LLamaBatch
     }
     #endregion
 
+    /// <summary>
+    /// Let llama.cpp use the arrays of this batch without copying them. Do not modify the batch before the pins are disposed.
+    /// </summary>
+    /// <param name="batch">Points into the arrays of this batch.</param>
+    /// <returns>The pins which keep the arrays in place.</returns>
     internal GroupDisposable ToNativeBatch(out LLamaNativeBatch batch)
     {
         // Sanity checking
@@ -143,8 +148,9 @@ public class LLamaBatch
                 tokens = (LLamaToken*)group.Add(_tokens.AsMemory().Pin()).Pointer,
             };
 
-            // Create pointers to each of the arrays in turns
-            for (var i = 0; i < _sequenceIdsPtrs.Length; i++)
+            // Create pointers to each of the arrays in turns. Not for the unused capacity: every pin is a GC handle, and after a prompt of 512
+            // tokens that would be 512 of them for every single token.
+            for (var i = 0; i < TokenCount; i++)
                 _sequenceIdsPtrs[i] = (IntPtr)group.Add(_sequenceIds[i].AsMemory().Pin()).Pointer;
         }
 
