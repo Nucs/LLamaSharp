@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
+using System.Threading;
 using LLama.Exceptions;
 
 namespace LLama.Native
@@ -718,6 +719,22 @@ namespace LLama.Native
         /// If these are ever resolved this lock can probably be removed.
         /// </summary>
         private static readonly object GlobalInferenceLock = new();
+
+        /// <summary>
+        /// Whether some context is being evaluated at this moment, so that another evaluation would have to wait. Only good for a decision
+        /// about speed, because it can already be different when the caller looks at the result.
+        /// </summary>
+        internal static bool IsEvaluating
+        {
+            get
+            {
+                if (!Monitor.TryEnter(GlobalInferenceLock))
+                    return true;
+
+                Monitor.Exit(GlobalInferenceLock);
+                return false;
+            }
+        }
 
         /// <summary>
         /// Wait until all computations are finished. This is automatically done when using any of the functions to obtain computation results

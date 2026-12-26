@@ -20,6 +20,9 @@ namespace LLama
     {
         private readonly ILogger? _logger;
 
+        // Decides where evaluations run. Never changes, and unlike the model it can be read after this context has been disposed.
+        private readonly bool _runsOnCpu;
+
         /// <summary>
         /// Total number of tokens in the context
         /// </summary>
@@ -108,6 +111,7 @@ namespace LLama
             Encoding = @params.Encoding;
 
             NativeHandle = SafeLLamaContextHandle.Create(model.NativeHandle, nativeParams);
+            _runsOnCpu = model.NativeHandle.RunsOnCpu;
 
             Vocab = model.Vocab;
         }
@@ -393,11 +397,11 @@ namespace LLama
         }
 
         /// <summary>
-        /// Run the encoder on the thread pool.
+        /// Run the encoder on another thread.
         /// </summary>
         /// <remarks>
         /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
-        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// wait for the rest. That wait takes most of the time, so it also happens on the other thread instead of blocking the caller
         /// (which may be a UI thread).
         /// </remarks>
         /// <param name="batch">The tokens to encode. Do not modify this batch before the task has completed.</param>
@@ -407,7 +411,7 @@ namespace LLama
         /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<EncodeResult> EncodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() =>
+            return EvaluateAsync(() =>
             {
                 var result = Encode(batch);
                 if (result == EncodeResult.Ok)
@@ -431,11 +435,11 @@ namespace LLama
         }
 
         /// <summary>
-        /// Decode a batch of tokens on the thread pool.
+        /// Decode a batch of tokens on another thread.
         /// </summary>
         /// <remarks>
         /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
-        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// wait for the rest. That wait takes most of the time, so it also happens on the other thread instead of blocking the caller
         /// (which may be a UI thread).
         /// </remarks>
         /// <param name="batch">The tokens to decode. Do not modify this batch before the task has completed.</param>
@@ -445,7 +449,7 @@ namespace LLama
         /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatch batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() =>
+            return EvaluateAsync(() =>
             {
                 var result = Decode(batch);
 
@@ -472,11 +476,11 @@ namespace LLama
         }
 
         /// <summary>
-        /// Decode a batch of embeddings on the thread pool.
+        /// Decode a batch of embeddings on another thread.
         /// </summary>
         /// <remarks>
         /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
-        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// wait for the rest. That wait takes most of the time, so it also happens on the other thread instead of blocking the caller
         /// (which may be a UI thread).
         /// </remarks>
         /// <param name="batch">The embeddings to decode. Do not modify this batch before the task has completed.</param>
@@ -486,7 +490,7 @@ namespace LLama
         /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<DecodeResult> DecodeAsync(LLamaBatchEmbeddings batch, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() =>
+            return EvaluateAsync(() =>
             {
                 var result = Decode(batch);
 
@@ -499,11 +503,11 @@ namespace LLama
         }
 
         /// <summary>
-        /// Decode any number of tokens on the thread pool, one <see cref="BatchSize"/> at a time. Only the last token gets logits.
+        /// Decode any number of tokens on another thread, one <see cref="BatchSize"/> at a time. Only the last token gets logits.
         /// </summary>
         /// <remarks>
         /// The task completes when the outputs can be read. A GPU only starts its work here, and whoever reads an output first has to
-        /// wait for the rest. That wait takes most of the time, so it also happens on the thread pool instead of blocking the caller
+        /// wait for the rest. That wait takes most of the time, so it also happens on the other thread instead of blocking the caller
         /// (which may be a UI thread).
         /// </remarks>
         /// <param name="tokens">The tokens to decode. Do not modify this list before the task has completed.</param>
@@ -518,17 +522,59 @@ namespace LLama
         /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
         public Task<(DecodeResult, int, int)> DecodeAsync(List<LLamaToken> tokens, LLamaSeqId id, LLamaBatch batch, int n_past, CancellationToken cancellationToken = default)
         {
-            return Task.Run(() =>
+            return DecodeAsync(tokens, id, batch, n_past, true, cancellationToken);
+        }
+
+        /// <summary>
+        /// Decode any number of tokens on another thread, for a caller who already knows whether the logits are going to be read.
+        /// </summary>
+        /// <remarks>
+        /// Not waiting matters to everybody who submits a long prompt in several calls. The next batch can then be prepared while a GPU still
+        /// works on this one, otherwise the GPU has nothing to do in between.
+        /// </remarks>
+        /// <param name="tokens">The tokens to decode. Do not modify this list before the task has completed.</param>
+        /// <param name="id">The sequence to add the tokens to.</param>
+        /// <param name="batch">
+        /// Batch to submit the tokens with, its contents are replaced. Afterwards it contains the last tokens, so the logits are at index
+        /// <c>batch.TokenCount - 1</c>.
+        /// </param>
+        /// <param name="n_past">Position of the first token.</param>
+        /// <param name="waitForOutputs">
+        /// Whether the task only completes when the logits can be read. Without it they can still be read, but the thread which does so has
+        /// to wait for the GPU.
+        /// </param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
+        /// <returns>A tuple, containing the decode result, the number of tokens that have <b>not</b> been decoded yet and the total number of tokens that have been decoded.</returns>
+        /// <exception cref="OperationCanceledException">Thrown if the operation was cancelled before it started.</exception>
+        internal Task<(DecodeResult, int, int)> DecodeAsync(List<LLamaToken> tokens, LLamaSeqId id, LLamaBatch batch, int n_past, bool waitForOutputs, CancellationToken cancellationToken)
+        {
+            return EvaluateAsync(() =>
             {
                 var past = n_past;
                 var res = NativeHandle.Decode(tokens, id, batch, ref past);
 
                 // Without tokens nothing has been decoded, so there is nothing to wait for either
-                if (res.Item1 == DecodeResult.Ok && tokens.Count > 0)
+                if (waitForOutputs && res.Item1 == DecodeResult.Ok && tokens.Count > 0)
                     NativeHandle.WaitForOutputs();
 
                 return (res.Item1, res.Item2, past);
             }, cancellationToken);
+        }
+
+        /// <summary>
+        /// Run an evaluation on the thread which suits the model best, so that it never blocks the caller.
+        /// </summary>
+        /// <typeparam name="T">Type of the result.</typeparam>
+        /// <param name="evaluation">Calls llama.cpp, and waits for the outputs if somebody is going to read them.</param>
+        /// <param name="cancellationToken">Can only prevent the work from starting, it does not interrupt it.</param>
+        /// <returns>A task with the result, or with the exception thrown by <paramref name="evaluation"/>.</returns>
+        private Task<T> EvaluateAsync<T>(Func<T> evaluation, CancellationToken cancellationToken)
+        {
+            // Several evaluations at the same time are faster on the CPU if the same thread does all of them. A single conversation and
+            // models on a GPU would only pay for the additional switch between threads.
+            return _runsOnCpu && SafeLLamaContextHandle.IsEvaluating
+                ? InferenceThread.Run(evaluation, cancellationToken)
+                : Task.Run(evaluation, cancellationToken);
         }
         #endregion
 

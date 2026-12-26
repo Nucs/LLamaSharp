@@ -247,7 +247,11 @@ namespace LLama
 
                 TryReuseMatchingPrefix();
 
-                var (result, _, pastTokensCount) = await Context.DecodeAsync(_embeds, LLamaSeqId.Zero, batch, _pastTokensCount);
+                // The logits are only read once the whole input has been submitted (see below). Waiting for them any earlier would leave a GPU
+                // without work between the batches of a long prompt.
+                var isLastInput = _embed_inps.Count <= _consumedTokensCount && !args.WaitForInput;
+
+                var (result, _, pastTokensCount) = await Context.DecodeAsync(_embeds, LLamaSeqId.Zero, batch, _pastTokensCount, isLastInput, CancellationToken.None);
                 _pastTokensCount = pastTokensCount;
 
                 if (result != DecodeResult.Ok)

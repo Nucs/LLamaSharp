@@ -129,11 +129,31 @@ namespace LLama.Native
         /// </summary>
         public Vocabulary Vocab => _vocab ??= new Vocabulary(this);
 
+        /// <summary>
+        /// Whether all layers of this model are on the CPU. Several contexts of such models should be evaluated by the same thread, see
+        /// <see cref="InferenceThread"/>.
+        /// </summary>
+        /// <remarks>
+        /// False if some of the layers are on a GPU, although the rest of them is on the CPU: one thread for everybody would then mean that all
+        /// contexts wait while that GPU is busy with one of them.
+        /// </remarks>
+        internal bool RunsOnCpu { get; private set; }
+
         /// <inheritdoc />
         protected override bool ReleaseHandle()
         {
             llama_model_free(handle);
             return true;
+        }
+
+        /// <summary>
+        /// Whether a model loaded with these parameters keeps all of its layers on the CPU.
+        /// </summary>
+        /// <param name="lparams">Parameters to load a model with.</param>
+        /// <returns>True if no layer was meant for a GPU, or if the loaded build of llama.cpp has no GPU to offer.</returns>
+        private static bool IsForCpu(LLamaModelParams lparams)
+        {
+            return lparams.n_gpu_layers == 0 || !NativeApi.llama_supports_gpu_offload();
         }
 
         /// <summary>
@@ -157,6 +177,7 @@ namespace LLama.Native
             if (handle.IsInvalid)
                 throw new LoadWeightsFailedException(modelPath);
 
+            handle.RunsOnCpu = IsForCpu(lparams);
             return handle;
         }
 
@@ -209,6 +230,7 @@ namespace LLama.Native
                         if (handle.IsInvalid)
                             throw new LoadWeightsFailedException(modelPaths);
 
+                        handle.RunsOnCpu = IsForCpu(lparams);
                         return handle;
                     }
                 }

@@ -247,7 +247,11 @@ namespace LLama
                 }
                 else
                 {
-                    var result = await Context.DecodeAsync(_embeds, LLamaSeqId.Zero, batch, _pastTokensCount, cancellationToken);
+                    // The logits are only read once the whole input has been submitted (see below). Waiting for them any earlier would leave
+                    // a GPU without work between the batches of a long prompt.
+                    var isLastInput = _embed_inps.Count <= _consumedTokensCount && !args.WaitForInput;
+
+                    var result = await Context.DecodeAsync(_embeds, LLamaSeqId.Zero, batch, _pastTokensCount, isLastInput, cancellationToken);
                     _pastTokensCount = result.Item3;
 
                     if (result.Item1 != DecodeResult.Ok) throw new LLamaDecodeError(result.Item1);

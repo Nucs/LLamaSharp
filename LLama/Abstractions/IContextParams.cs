@@ -75,13 +75,25 @@ public interface IContextParams
     Encoding Encoding { get; }
 
     /// <summary>
-    /// Number of threads (null = autodetect) (n_threads)
+    /// Number of CPU threads for evaluating single tokens, that is for generating the response of one conversation (null = half of the logical
+    /// processors) (n_threads)
     /// </summary>
+    /// <remarks>
+    /// The best value depends on the model and on what else is running. If nothing else is, one thread per physical core can be up to 1.2x
+    /// faster than the default with models of 1B parameters and more. On a busy computer it is slower, because all threads have to wait
+    /// whenever another program interrupts one of them. Irrelevant if all layers are on a GPU.
+    /// </remarks>
     int? Threads { get; }
 
     /// <summary>
-    /// Number of threads to use for batch processing (null = autodetect) (n_threads)
+    /// Number of CPU threads for evaluating several tokens at once: prompts, embeddings, and conversations which share a batch (null = half of
+    /// the logical processors) (n_threads_batch)
     /// </summary>
+    /// <remarks>
+    /// This decides how long it takes until the first token of a response. The default leaves room for other programs. If they do not need it,
+    /// one thread per physical core is 1.1x to 1.3x faster on processors which also have efficiency cores, and up to 1.5x on those without
+    /// hyper-threading. If they do, the same number can be several times slower than the default. Irrelevant if all layers are on a GPU.
+    /// </remarks>
     int? BatchThreads { get; }
 
     /// <summary>
